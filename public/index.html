@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>画布台</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body data-theme="day">
+<header class="topbar">
+  <div class="brand"><span class="dot"></span>画布台 <small id="statLine"></small><span id="linkDot" class="link-dot" title="实时连接"></span></div>
+  <div class="viewtabs" id="viewTabs">
+    <button data-view="single" class="active" title="单图评审">单图</button>
+    <button data-view="matrix" title="矩阵缩略图：一次看很多张">矩阵</button>
+    <button data-view="graph" title="关系图：有上下文联系的图">关系</button>
+  </div>
+  <div class="top-actions">
+    <input id="search" placeholder="搜索 / 编号回车直达" autocomplete="off">
+    <button id="btnTheme" class="ghost" title="日夜切换">夜</button>
+    <button id="btnUpload" class="ghost" title="从文件导入">导入</button>
+    <button id="btnQuit" class="ghost danger" title="退出服务">退出</button>
+  </div>
+</header>
+
+<main class="layout">
+  <aside class="sidebar">
+    <div class="tabs" id="tabs">
+      <button data-filter="all" class="active">全部</button>
+      <button data-filter="pending">待评 <b id="pendingBadge">0</b></button>
+      <button data-filter="empty">未评</button>
+      <button data-filter="archived">归档</button>
+    </div>
+    <div class="tree" id="folderTree"></div>
+    <div class="pathbar hidden" id="pathBar"><span id="pathText"></span><button id="pathClear" title="回到全部">✕</button></div>
+    <div class="grid" id="assetGrid"></div>
+    <div class="side-foot" id="sideFoot">
+      <span class="footinfo"></span>
+      <button id="btnFitMode" class="mini" title="缩略图显示方式：完整显示 / 填满方框">缩略：完整</button>
+    </div>
+  </aside>
+
+  <section class="viewer" id="viewer">
+    <div class="stage" id="stage">
+      <div class="empty-hint" id="emptyHint">
+        从左侧选一张，或把图片/视频直接拖进这里<br>
+        <small>Ctrl+V 也能贴剪贴板里的图</small>
+      </div>
+      <div class="frame hidden" id="frame">
+        <img id="baseImg" class="hidden" alt="">
+        <video id="baseVideo" class="hidden" muted playsinline></video>
+        <canvas id="overlay"></canvas>
+      </div>
+      <div class="zoombar hidden" id="zoombar">
+        <button id="zoomOut" title="缩小 (-)">−</button>
+        <button id="zoomLabel" class="zoomval" title="双击画面：适应 / 1:1">100%</button>
+        <button id="zoomIn" title="放大 (+)">＋</button>
+        <button id="zoomFit" title="适应窗口 (0)">适应</button>
+      </div>
+    </div>
+
+    <div class="vbar hidden" id="vbar">
+      <button id="btnPlay" class="ghost">▶</button>
+      <input type="range" id="seek" min="0" max="1000" value="0">
+      <span class="tc" id="tcLabel">0.0s</span>
+    </div>
+
+    <div class="toolbar" id="toolbar">
+      <div class="tools" id="tools">
+        <button data-tool="pen" class="active" title="铅笔 (P)">✎</button>
+        <button data-tool="rect" title="矩形 (R)">▭</button>
+        <button data-tool="ellipse" title="圈选 (E)">◯</button>
+        <button data-tool="arrow" title="箭头 (A)">↗</button>
+        <button data-tool="text" title="文字 (T)">T</button>
+      </div>
+      <div class="swatches" id="swatches"></div>
+      <span class="color-legend" title="颜色是给 AI 的语义：红=要改 · 黄=待定 · 绿=通过 · 橙=小问题 · 紫=参考">红=要改 · 黄=待定 · 绿=通过 · 橙=小问题 · 紫=参考</span>
+      <input type="range" id="width" min="1" max="14" value="3" title="笔粗">
+      <button id="btnUndo" class="ghost" title="撤销 (Ctrl+Z)">撤销</button>
+      <button id="btnClear" class="ghost" title="清空本页标注">清空</button>
+      <span class="spacer"></span>
+      <div class="fb-kind">
+        <label><input type="radio" name="fbkind" value="instruction" checked> 要改的</label>
+        <label><input type="radio" name="fbkind" value="note"> 记一笔</label>
+      </div>
+    </div>
+
+    <div class="composer">
+      <textarea id="fbBody" placeholder="这次批注的说明（图上的文字已经足够时可以不写）"></textarea>
+      <div class="composer-actions">
+        <span class="meta" id="assetMeta">未选中资产</span>
+        <button id="btnSubmit" class="primary" disabled>提交给 AI</button>
+      </div>
+    </div>
+
+    <div class="matrix hidden" id="matrixView"></div>
+
+    <div class="graph hidden" id="graphView">
+      <div class="graph-bar">
+        <span class="gtitle">上下文关系图</span>
+        <span class="gchip hidden" id="gFocus"></span>
+        <button id="gAll" class="mini hidden" title="显示全部关系">看全部关系</button>
+        <span class="ghint" id="graphHint"></span>
+        <span class="spacer"></span>
+        <button id="gZoomOut" class="mini" title="缩小">−</button>
+        <button id="gZoomLabel" class="mini" title="重置缩放">100%</button>
+        <button id="gZoomIn" class="mini" title="放大">＋</button>
+        <button id="gFit" class="mini" title="适应窗口">适应</button>
+      </div>
+      <div class="graph-wrap" id="graphWrap">
+        <div class="graph-empty hidden" id="graphEmpty">
+          还没有上下文关系。<br>
+          改版时带 <code>--parent</code> 登记，或用 <code>canvas.mjs link A B</code> 手动连线，这里就会出现连线图。
+        </div>
+        <div class="graph-world" id="graphWorld">
+          <svg id="graphSvg"></svg>
+          <div id="graphNodes"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <aside class="inspector">
+    <div class="insp-title">评审记录</div>
+    <div class="fb-list" id="fbList"></div>
+    <div class="insp-foot" id="inspFoot" hidden>
+      <div class="lineage" id="lineage"></div>
+      <label>资产状态
+        <select id="assetStatus">
+          <option value="draft">草稿</option>
+          <option value="review">评审中</option>
+          <option value="final">已定稿</option>
+          <option value="archived">归档</option>
+        </select>
+      </label>
+      <label>目录
+        <input id="assetFolder" list="folderList" placeholder="未分类" autocomplete="off">
+      </label>
+      <datalist id="folderList"></datalist>
+      <div class="insp-actions">
+        <button id="btnDeleteAsset" class="mini danger" title="永久删除（含文件和批注），不可恢复">删除这个资产</button>
+      </div>
+      <div class="note" id="inspNote"></div>
+    </div>
+  </aside>
+</main>
+
+<div id="toast" class="toast"></div>
+<input type="file" id="filePicker" multiple hidden accept="image/*,video/*">
+<script src="/app.js" type="module"></script>
+</body>
+</html>

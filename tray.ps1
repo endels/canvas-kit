@@ -1,4 +1,4 @@
-﻿# 画布台 · 托盘启动器（无控制台窗口）
+﻿# 画布台 · 托盘启动器（无控制台窗口，多项目）
 # 由「启动画布台.vbs」静默调用；也可右键「使用 PowerShell 运行」调试。
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -6,8 +6,6 @@ Add-Type -AssemblyName System.Drawing
 
 $ErrorActionPreference = 'Stop'
 $script:root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$script:port = if ($env:CANVAS_PORT) { [int]$env:CANVAS_PORT } else { 8787 }
-$script:url = "http://127.0.0.1:$($script:port)"
 $script:logDir = Join-Path $script:root 'data'
 $script:serverLog = Join-Path $script:logDir 'server.log'
 $script:trayLog = Join-Path $script:logDir 'tray.log'
@@ -22,11 +20,48 @@ function Write-TrayLog([string]$msg) {
   } catch { }
 }
 
-function Test-Server {
+# ---------- 读取项目列表（projects.json；没有就单项目 8787） ----------
+function Read-Projects {
+  $list = @()
+  $cfg = Join-Path $script:root 'projects.json'
+  if (Test-Path -LiteralPath $cfg) {
+    try {
+      $raw = Get-Content -LiteralPath $cfg -Raw -Encoding UTF8 | ConvertFrom-Json
+      foreach ($p in $raw.projects) {
+        if ($p -and $p.port) {
+          $dataDir = [string]$p.data
+          if (-not $dataDir) { $dataDir = Join-Path $script:root 'data' }
+          elseif (-not [System.IO.Path]::IsPathRooted($dataDir)) { $dataDir = Join-Path $script:root $dataDir }
+          $list += [pscustomobject]@{
+            id = [string]$p.id; name = [string]$p.name; port = [int]$p.port;
+            prefix = [string]$p.prefix; data = $dataDir
+          }
+        }
+      }
+    } catch {
+      Write-TrayLog "读取 projects.json 失败: $($_.Exception.Message)"
+    }
+  }
+  if ($list.Count -eq 0) {
+    $port = if ($env:CANVAS_PORT) { [int]$env:CANVAS_PORT } else { 8787 }
+    $list = @([pscustomobject]@{ id = 'default'; name = '画布台'; port = $port; prefix = 'A'; data = (Join-Path $script:root 'data') })
+  }
+  return $list
+}
+
+$script:projects = Read-Projects
+$script:port = $script:projects[0].port
+$script:url = "http://127.0.0.1:$($script:port)"
+
+function Test-Url([string]$u) {
   try {
-    $r = Invoke-WebRequest -Uri "$($script:url)/api/pending" -UseBasicParsing -TimeoutSec 1
+    $r = Invoke-WebRequest -Uri "$u/api/pending" -UseBasicParsing -TimeoutSec 1
     return ($r.StatusCode -eq 200)
   } catch { return $false }
+}
+
+function Test-Server {
+  return (Test-Url $script:url)
 }
 
 function Get-NodeExe {
@@ -49,11 +84,15 @@ function Start-MyServer {
   $p = New-Object System.Diagnostics.Process
   $p.StartInfo = $psi
   [void]$p.Start()
-  Write-TrayLog "server started pid=$($p.Id)"
+  Write-TrayLog "server started pid=$($p.Id) projects=$($script:projects.Count)"
 
-  for ($i = 0; $i -lt 40; $i++) {
+  for ($i = 0; $i -lt 50; $i++) {
     Start-Sleep -Milliseconds 150
-    if (Test-Server) { break }
+    $up = 0
+    foreach ($proj in $script:projects) {
+      if (Test-Url "http://127.0.0.1:$($proj.port)") { $up++ }
+    }
+    if ($up -ge $script:projects.Count) { break }
   }
   return $p
 }
@@ -120,30 +159,56 @@ function New-CanvasIcon {
 
 $script:notify = New-Object System.Windows.Forms.NotifyIcon
 $script:notify.Icon = New-CanvasIcon
-$script:notify.Text = "画布台 · 端口 $($script:port)"
+if ($script:projects.Count -gt 1) {
+  $script:notify.Text = "画布台 · $($script:projects.Count) 个项目"
+} else {
+  $script:notify.Text = "画布台 · $($script:projects[0].name)"
+}
 $script:notify.Visible = $true
 
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
-$miOpen = $menu.Items.Add('打开画布台')
-$miFolder = $menu.Items.Add('打开数据文件夹')
+
+# 每个项目一个打开入口
+foreach ($proj in $script:projects) {
+  $label = if ($script:projects.Count -gt 1) { "打开 $($proj.name)  :$($proj.port)" } else { '打开画布台' }
+  $mi = $menu.Items.Add($label)
+  $projUrl = "http://127.0.0.1:$($proj.port)"
+  $mi.add_Click({
+    if (-not (Test-Server)) { $script:proc = Start-MyServer }
+    Start-Process $projUrl
+  }.GetNewClosure())
+}
+
+# 数据目录子菜单
+if ($script:projects.Count -gt 1) {
+  $miFolder = New-Object System.Windows.Forms.ToolStripMenuItem
+  $miFolder.Text = '打开数据目录'
+  foreach ($proj in $script:projects) {
+    $sub = $miFolder.DropDownItems.Add($proj.name)
+    $dataDir = $proj.data
+    $sub.add_Click({ Start-Process $dataDir }.GetNewClosure())
+  }
+  [void]$menu.Items.Add($miFolder)
+} else {
+  $miFolder = $menu.Items.Add('打开数据文件夹')
+  $dataDir = $script:projects[0].data
+  $miFolder.add_Click({ Start-Process $dataDir }.GetNewClosure())
+}
+
 $miRestart = $menu.Items.Add('重启服务')
 [void]$menu.Items.Add('-')
 $miQuit = $menu.Items.Add('退出')
 
 $script:notify.ContextMenuStrip = $menu
-$script:notify.ShowBalloonTip(3000, '画布台', "已在托盘运行 · 端口 $($script:port)。右键图标 → 退出。", 'Info')
+if ($script:projects.Count -gt 1) {
+  $script:notify.ShowBalloonTip(3000, '画布台', "已在托盘运行 · $($script:projects.Count) 个项目。右键图标 → 退出。", 'Info')
+} else {
+  $script:notify.ShowBalloonTip(3000, '画布台', "已在托盘运行 · 端口 $($script:port)。右键图标 → 退出。", 'Info')
+}
+
 $script:notify.add_DoubleClick({
   if (-not (Test-Server)) { $script:proc = Start-MyServer }
   Start-Process $script:url
-})
-
-$miOpen.add_Click({
-  if (-not (Test-Server)) { $script:proc = Start-MyServer }
-  Start-Process $script:url
-})
-
-$miFolder.add_Click({
-  Start-Process $script:logDir
 })
 
 $miRestart.add_Click({
@@ -168,12 +233,22 @@ $timer.add_Tick({
     $script:notify.Text = '画布台 · 已停止（双击重启）'
     return
   }
-  try {
-    $r = Invoke-WebRequest -Uri "$($script:url)/api/pending" -UseBasicParsing -TimeoutSec 1
-    $j = $r.Content | ConvertFrom-Json
-    $script:notify.Text = "画布台 · $($j.stats.assets) 项 · $($j.stats.pending) 待处理"
-  } catch {
+  $totalA = 0; $totalP = 0; $up = 0
+  foreach ($proj in $script:projects) {
+    try {
+      $r = Invoke-WebRequest -Uri "http://127.0.0.1:$($proj.port)/api/pending" -UseBasicParsing -TimeoutSec 1
+      $j = $r.Content | ConvertFrom-Json
+      $totalA += [int]$j.stats.assets
+      $totalP += [int]$j.stats.pending
+      $up++
+    } catch { }
+  }
+  if ($up -eq 0) {
     $script:notify.Text = '画布台 · 无响应'
+  } elseif ($script:projects.Count -gt 1) {
+    $script:notify.Text = "画布台 · $up/$($script:projects.Count) 项目 · $totalA 项 · $totalP 待处理"
+  } else {
+    $script:notify.Text = "画布台 · $totalA 项 · $totalP 待处理"
   }
 })
 $timer.Start()

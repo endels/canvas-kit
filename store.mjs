@@ -1,4 +1,4 @@
-// store.mjs — 画布台的数据层：资产台账 + 批注。server.mjs 与 canvas.mjs 共用。
+// store.mjs — 画布台的数据层：资产台账 + 批注。每个项目一个实例（各自独立的 data 目录）。
 // 零依赖：只用 node: 内置模块（Node 22.13+ 的 node:sqlite）。
 import fs from 'node:fs';
 import path from 'node:path';
@@ -7,16 +7,38 @@ import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 
 export const ROOT = path.dirname(fileURLToPath(import.meta.url)); // .../canvas
-export const DATA = path.join(ROOT, 'data');
-export const ASSETS_DIR = path.join(DATA, 'assets');
-export const FEEDBACK_DIR = path.join(DATA, 'feedback');
-export const THUMBS_DIR = path.join(DATA, 'thumbs');
-export const DB_FILE = path.join(DATA, 'canvas.db');
-export const WORKSPACE = process.env.CANVAS_WORKSPACE || path.dirname(ROOT);
 
-for (const d of [DATA, ASSETS_DIR, FEEDBACK_DIR, THUMBS_DIR]) fs.mkdirSync(d, { recursive: true });
+/** 没配 projects.json 时的默认项目（保持老行为：数据在 canvas/data） */
+export function defaultProject(env = process.env) {
+  return {
+    id: 'default',
+    name: '画布台',
+    port: Number(env.CANVAS_PORT || 8787),
+    prefix: String(env.CANVAS_PREFIX || 'A').toUpperCase(),
+    data: path.resolve(env.CANVAS_DATA || path.join(ROOT, 'data')),
+    workspace: path.resolve(env.CANVAS_WORKSPACE || path.dirname(ROOT)),
+  };
+}
 
-const SCHEMA = `
+/**
+ * 打开一个项目的存储。
+ * @param {{id?:string,name?:string,port?:number,prefix?:string,data:string,workspace:string}} project
+ */
+export function createStore(project) {
+  const P = project || defaultProject();
+  const idName = P.id || 'default';
+  const name = P.name || idName;
+  const port = Number(P.port || 8787);
+  const PREFIX = String(P.prefix || 'A').trim().toUpperCase().slice(0, 1) || 'A';
+  const DATA = path.resolve(P.data || path.join(ROOT, 'data'));
+  const WORKSPACE = path.resolve(P.workspace || path.dirname(ROOT));
+  const ASSETS_DIR = path.join(DATA, 'assets');
+  const FEEDBACK_DIR = path.join(DATA, 'feedback');
+  const THUMBS_DIR = path.join(DATA, 'thumbs');
+  const DB_FILE = path.join(DATA, 'canvas.db');
+  for (const d of [DATA, ASSETS_DIR, FEEDBACK_DIR, THUMBS_DIR]) fs.mkdirSync(d, { recursive: true });
+
+  const SCHEMA = `
 CREATE TABLE IF NOT EXISTS assets (
   id         TEXT PRIMARY KEY,
   file       TEXT NOT NULL,              -- 'assets/<id>.png'（拷贝进库）或 workspace 相对路径 / 绝对路径（链接引用）
@@ -73,7 +95,7 @@ CREATE TABLE IF NOT EXISTS asset_links (
 `;
 
 let _db = null;
-export function db() {
+function db() {
   if (_db) return _db;
   _db = new DatabaseSync(DB_FILE);
   _db.exec('PRAGMA journal_mode = WAL');
@@ -94,24 +116,24 @@ function ensureColumn(d, table, col, decl) {
 }
 
 /** 目录规范化：去掉首尾斜杠，空值当未分类；「未分类」是虚拟桶，不打标签 */
-export function normFolder(f) {
+function normFolder(f) {
   if (f === undefined || f === null) return null;
   const s = String(f).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').replace(/\/{2,}/g, '/').trim();
   if (!s || s === '未分类') return null;
   return s;
 }
 
-export const nowISO = () => new Date().toISOString();
+const nowISO = () => new Date().toISOString();
 
 /** 数据版本号：任何写操作 +1，服务端据此推送页面刷新 */
-export function bumpRev() {
+function bumpRev() {
   try {
     db().prepare(`INSERT INTO rev (k, v) VALUES ('n', 1)
       ON CONFLICT(k) DO UPDATE SET v = v + 1`).run();
   } catch { /* 版本号失败不影响主流程 */ }
 }
 
-export function getRev() {
+function getRev() {
   try {
     const r = db().prepare(`SELECT v FROM rev WHERE k = 'n'`).get();
     return r ? Number(r.v) : 0;
@@ -124,7 +146,7 @@ function localDay(d = new Date()) {
 }
 
 /** 发号：A-20261206-001 / F-20261206-001 */
-export function nextId(prefix) {
+function nextId(prefix) {
   const d = db();
   const key = `${prefix}-${localDay()}`;
   const row = d.prepare('SELECT v FROM seq WHERE k = ?').get(key);
@@ -136,7 +158,7 @@ export function nextId(prefix) {
 const IMG_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.avif']);
 const VID_EXT = new Set(['.mp4', '.webm', '.mov', '.m4v', '.mkv']);
 
-export function kindOf(ext) {
+function kindOf(ext) {
   const e = ext.toLowerCase();
   if (e === '.gif') return 'gif';
   if (VID_EXT.has(e)) return 'video';
@@ -144,7 +166,7 @@ export function kindOf(ext) {
   return 'image';
 }
 
-export function extFromMime(mime = '', name = '') {
+function extFromMime(mime = '', name = '') {
   const m = mime.toLowerCase();
   const map = {
     'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif',
@@ -158,7 +180,7 @@ export function extFromMime(mime = '', name = '') {
 }
 
 /** ffprobe 探测宽高/时长，失败返回空值（不影响入库） */
-export function probe(file) {
+function probe(file) {
   try {
     const out = execFileSync(
       'ffprobe',
@@ -192,7 +214,7 @@ function hasAlpha(file) {
 }
 
 /** 生成缩略图（图片/动图/视频通吃，最长边 420）；有透明通道存 png，否则 jpg */
-export function makeThumb(id, filePath, kind) {
+function makeThumb(id, filePath, kind) {
   try {
     const alpha = hasAlpha(filePath);
     const out = path.join(THUMBS_DIR, `${id}.${alpha ? 'png' : 'jpg'}`);
@@ -212,7 +234,7 @@ export function makeThumb(id, filePath, kind) {
 }
 
 /** 给一条资产补缩略图（已有就跳过），返回相对 DATA 的路径 */
-export function ensureThumb(asset) {
+function ensureThumb(asset) {
   for (const ext of ['png', 'jpg']) {
     const p = path.join(THUMBS_DIR, `${asset.id}.${ext}`);
     if (fs.existsSync(p)) {
@@ -238,20 +260,20 @@ function relToWorkspace(p) {
 }
 
 /** 把绝对路径解析回可读的绝对路径（file 字段可能是库内相对 or 工作区相对 or 绝对） */
-export function resolveAssetPath(file) {
+function resolveAssetPath(file) {
   if (path.isAbsolute(file)) return file;
   if (file.startsWith('assets/')) return path.join(DATA, file);
   return path.join(WORKSPACE, file);
 }
 
-export function createAsset(opts) {
+function createAsset(opts) {
   const {
     srcPath = null, buffer = null, ext = null, mime = '',
     title = null, prompt = null, source = 'user', session = null,
     parentId = null, folder = null, tags = null, copy = true, meta = null, status = 'draft',
   } = opts || {};
   const d = db();
-  const id = nextId('A');
+  const id = nextId(PREFIX);
   let file, kind, probed = { w: null, h: null, duration: null };
 
   if (srcPath) {
@@ -295,7 +317,7 @@ const ASSET_COLS = `a.*,
   (SELECT COUNT(*) FROM feedbacks f WHERE f.asset_id = a.id) AS fb_count,
   (SELECT COUNT(*) FROM feedbacks f WHERE f.asset_id = a.id AND f.status = 'pending') AS pending_count`;
 
-export function getAssetRow(id) {
+function getAssetRow(id) {
   return db().prepare(`SELECT ${ASSET_COLS} FROM assets a WHERE a.id = ?`).get(id) || null;
 }
 
@@ -327,7 +349,7 @@ function buildAssetWhere({ q = '', status = '', filter = 'all', folder = '' }) {
   return { where, args };
 }
 
-export function listAssets({ q = '', status = '', filter = 'all', folder = '', limit = 5000, offset = 0 } = {}) {
+function listAssets({ q = '', status = '', filter = 'all', folder = '', limit = 5000, offset = 0 } = {}) {
   const { where, args } = buildAssetWhere({ q, status, filter, folder });
   const sql = `SELECT ${SLIM_COLS} FROM assets a
     ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
@@ -336,7 +358,7 @@ export function listAssets({ q = '', status = '', filter = 'all', folder = '', l
 }
 
 /** 同条件下的总数（用于判断是否还有更多） */
-export function countAssets({ q = '', status = '', filter = 'all', folder = '' } = {}) {
+function countAssets({ q = '', status = '', filter = 'all', folder = '' } = {}) {
   const { where, args } = buildAssetWhere({ q, status, filter, folder });
   const sql = `SELECT COUNT(*) AS n FROM assets a
     ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`;
@@ -344,30 +366,30 @@ export function countAssets({ q = '', status = '', filter = 'all', folder = '' }
 }
 
 /** 目录统计（只统计有资产的目录，前端按 '/' 拼树） */
-export function folderStats() {
+function folderStats() {
   return db().prepare(`SELECT a.folder AS folder, COUNT(*) AS n,
       SUM((SELECT COUNT(*) FROM feedbacks f WHERE f.asset_id = a.id AND f.status = 'pending')) AS p
     FROM assets a WHERE a.status <> 'archived' GROUP BY a.folder`).all();
 }
 
 /** 所有用过的目录（用于输入提示） */
-export function folderPaths() {
+function folderPaths() {
   return db().prepare(`SELECT DISTINCT folder FROM assets WHERE folder IS NOT NULL AND folder <> '' ORDER BY folder`).all().map((r) => r.folder);
 }
 
-export function getAsset(id) {
+function getAsset(id) {
   return getAssetRow(id);
 }
 
-export function listFeedback(assetId) {
+function listFeedback(assetId) {
   return db().prepare('SELECT * FROM feedbacks WHERE asset_id = ? ORDER BY created_at ASC').all(assetId);
 }
 
-export function getFeedback(id) {
+function getFeedback(id) {
   return db().prepare('SELECT * FROM feedbacks WHERE id = ?').get(id) || null;
 }
 
-export function addFeedback(f) {
+function addFeedback(f) {
   const d = db();
   const id = f.id || nextId('F');
   d.prepare(`INSERT INTO feedbacks
@@ -382,7 +404,7 @@ export function addFeedback(f) {
   return getFeedback(id);
 }
 
-export function setFeedbackStatus(id, status, reply) {
+function setFeedbackStatus(id, status, reply) {
   const d = db();
   const cur = getFeedback(id);
   if (!cur) return null;
@@ -393,7 +415,7 @@ export function setFeedbackStatus(id, status, reply) {
 }
 
 /** 真删：库内媒体 + 缩略图 + 批注图 + DB 记录。链接引用的外部文件只解除引用、不删源文件。 */
-export function deleteAsset(id) {
+function deleteAsset(id) {
   const d = db();
   const a = getAssetRow(id);
   if (!a) return null;
@@ -435,7 +457,7 @@ export function deleteAsset(id) {
 
 /** 新版本落地时，把老图上还开着的评审结案并连线到新资产。
  *  ids 为空 = 老图上所有 pending/acked 都算被这一版回应了。 */
-export function closeReviewsForNewVersion(parentId, newAssetId, ids = null) {
+function closeReviewsForNewVersion(parentId, newAssetId, ids = null) {
   const d = db();
   const rows = ids && ids.length
     ? ids.map((i) => getFeedback(i)).filter(Boolean)
@@ -452,7 +474,7 @@ export function closeReviewsForNewVersion(parentId, newAssetId, ids = null) {
 }
 
 /** 版本连线：上一版 + 后续所有版本 */
-export function lineage(asset) {
+function lineage(asset) {
   const d = db();
   const parent = asset && asset.parent_id ? getAssetRow(asset.parent_id) : null;
   const children = asset
@@ -462,13 +484,13 @@ export function lineage(asset) {
 }
 
 /** 某条评审是由哪张新图结案的 */
-export function resolverOf(fb) {
+function resolverOf(fb) {
   if (!fb || !fb.resolved_by) return null;
   return getAssetRow(fb.resolved_by);
 }
 
 /** 手动加一条上下文关系（dirname: 拼接/参考/同源…） */
-export function linkAssets(src, dst, kind = 'related') {
+function linkAssets(src, dst, kind = 'related') {
   const d = db();
   if (!getAssetRow(src) || !getAssetRow(dst) || src === dst) return false;
   d.prepare(`INSERT INTO asset_links (src, dst, kind, created_at) VALUES (?,?,?,?)
@@ -477,7 +499,7 @@ export function linkAssets(src, dst, kind = 'related') {
   return true;
 }
 
-export function unlinkAssets(src, dst, kind = null) {
+function unlinkAssets(src, dst, kind = null) {
   const d = db();
   const r = kind
     ? d.prepare('DELETE FROM asset_links WHERE src = ? AND dst = ? AND kind = ?').run(src, dst, kind)
@@ -487,7 +509,7 @@ export function unlinkAssets(src, dst, kind = null) {
 }
 
 /** 与某张图有上下文关系的所有资产 id（按连线传递闭包，不含自己；已归档不算） */
-export function relatedIds(assetId) {
+function relatedIds(assetId) {
   const d = db();
   const alive = new Set(d.prepare(`SELECT id FROM assets WHERE status <> 'archived'`).all().map((r) => r.id));
   if (!alive.has(assetId)) return [];
@@ -512,7 +534,7 @@ export function relatedIds(assetId) {
 }
 
 /** 某张图的手动关系线（asset_links）：来源（多对一）和派生物（一对多） */
-export function linksOf(assetId) {
+function linksOf(assetId) {
   const d = db();
   const incoming = d.prepare(`SELECT l.src AS id, l.kind, a.title, a.kind AS asset_kind
     FROM asset_links l JOIN assets a ON a.id = l.src WHERE l.dst = ? ORDER BY l.created_at`).all(assetId);
@@ -522,7 +544,7 @@ export function linksOf(assetId) {
 }
 
 /** 关系图数据：节点（全部未归档资产）+ 边（parent_id 版本线 + asset_links） */
-export function graphData() {
+function graphData() {
   const d = db();
   const nodes = d.prepare(`SELECT id, title, kind, thumb, parent_id, folder, created_at
     FROM assets WHERE status <> 'archived' ORDER BY created_at ASC`).all();
@@ -542,7 +564,7 @@ export function graphData() {
 }
 
 /** 删一条评审记录（连同它的批注图/局部图），资产本身不动 */
-export function deleteFeedback(id) {
+function deleteFeedback(id) {
   const d = db();
   const f = getFeedback(id);
   if (!f) return null;
@@ -566,7 +588,7 @@ export function deleteFeedback(id) {
   return removed;
 }
 
-export function updateAsset(id, patch = {}) {
+function updateAsset(id, patch = {}) {
   const allowed = ['title', 'prompt', 'tags', 'status', 'parent_id', 'folder'];
   const sets = [];
   const args = [];
@@ -583,7 +605,7 @@ export function updateAsset(id, patch = {}) {
   return getAssetRow(id);
 }
 
-export function pendingFeedback({ assetId = null, limit = 200, statuses = ['pending'] } = {}) {
+function pendingFeedback({ assetId = null, limit = 200, statuses = ['pending'] } = {}) {
   const marks = statuses.map(() => '?').join(',');
   const sql = `SELECT f.*, a.title AS asset_title, a.kind AS asset_kind, a.file AS asset_file,
       a.w AS asset_w, a.h AS asset_h, a.prompt AS asset_prompt
@@ -596,7 +618,7 @@ export function pendingFeedback({ assetId = null, limit = 200, statuses = ['pend
   return db().prepare(sql).all(...args);
 }
 
-export function stats() {
+function stats() {
   const d = db();
   const one = (sql) => d.prepare(sql).get().n;
   return {
@@ -607,7 +629,7 @@ export function stats() {
   };
 }
 
-export function walkFiles(dir, out = [], depth = 0) {
+function walkFiles(dir, out = [], depth = 0) {
   if (depth > 6) return out;
   let items;
   try { items = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
@@ -618,4 +640,11 @@ export function walkFiles(dir, out = [], depth = 0) {
     else if (/\.(png|jpe?g|webp|gif|bmp|avif|mp4|webm|mov|m4v)$/i.test(it.name)) out.push(p);
   }
   return out;
+}
+
+  return {
+    project: P, id: idName, name, port, prefix: PREFIX, ROOT,
+    DATA, WORKSPACE, ASSETS_DIR, FEEDBACK_DIR, THUMBS_DIR, DB_FILE,
+    db, normFolder, nowISO, bumpRev, getRev, nextId, kindOf, extFromMime, probe, makeThumb, ensureThumb, resolveAssetPath, createAsset, getAssetRow, listAssets, countAssets, folderStats, folderPaths, getAsset, listFeedback, getFeedback, addFeedback, setFeedbackStatus, deleteAsset, closeReviewsForNewVersion, lineage, resolverOf, linkAssets, unlinkAssets, relatedIds, linksOf, graphData, deleteFeedback, updateAsset, pendingFeedback, stats, walkFiles,
+  };
 }

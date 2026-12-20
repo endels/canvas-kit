@@ -58,6 +58,11 @@ async function load(opts = {}) {
   S.assets = d.assets || [];
   S.folders = d.folders || [];
   S.folderPaths = d.folderPaths || [];
+  if (d.project && d.project.name) {
+    document.title = `画布台 · ${d.project.name}`;
+    const pn = $('#projName');
+    if (pn) pn.textContent = `· ${d.project.name}`;
+  }
   if (!opts.keepView) S.renderLimit = 60;
   renderStats(d.stats, d.server);
   renderTree();
@@ -1335,7 +1340,7 @@ function bindGlobal() {
   });
 
   $('#btnQuit').addEventListener('click', async () => {
-    if (!confirm('退出画布台服务？页面将断开。')) return;
+    if (!confirm('退出画布台？（所有项目的服务都会停止，页面将断开）')) return;
     try { await fetch('/api/exit', { method: 'POST' }); } catch {}
     toast('服务已退出，可以关掉这个页面了');
   });

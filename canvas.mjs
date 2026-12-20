@@ -1,12 +1,18 @@
 #!/usr/bin/env node
 // canvas.mjs — 画布台命令行（AI 侧与人工侧共用）。直接读写同一个 SQLite，不依赖服务是否在跑。
+// 多项目：按当前目录自动判断属于哪个项目（见 projects.mjs），也可 --project <id> 指定。
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
-import * as S from './store.mjs';
+import * as Store from './store.mjs';
+import {
+  loadRegistry, resolveProject, saveRegistry, normalizeProject, CONFIG_FILE,
+} from './projects.mjs';
 
-const PORT = Number(process.env.CANVAS_PORT || 8787);
-const URL_BASE = `http://127.0.0.1:${PORT}`;
+/** 当前项目的 store（在 main 里初始化） */
+let S = null;
+let PROJECT = null;
+let URL_BASE = 'http://127.0.0.1:8787';
 
 function parseArgs(argv) {
   const pos = [];
@@ -391,12 +397,127 @@ async function cmdOpen() {
 }
 
 function cmdPaths() {
+  out(`项目     ${S.id} · ${S.name}  (端口 ${S.port} · 前缀 ${S.prefix})`);
   out(`根目录   ${S.ROOT}`);
   out(`工作区   ${S.WORKSPACE}`);
   out(`数据     ${S.DATA}`);
   out(`资产     ${S.ASSETS_DIR}`);
   out(`批注     ${S.FEEDBACK_DIR}`);
   out(`数据库   ${S.DB_FILE}`);
+}
+
+/* ---------------- 多项目管理 ---------------- */
+function cmdProjects() {
+  const reg = loadRegistry();
+  out(reg.legacy ? '（没有 projects.json：当前是单项目模式，数据在 canvas/data，端口 8787）' : `项目注册表: ${CONFIG_FILE}`);
+  out(pad('ID', 12) + pad('名称', 14) + pad('端口', 7) + pad('前缀', 6) + '数据目录');
+  out(line());
+  for (const p of reg.projects) {
+    out(pad(p.id, 12) + pad(p.name, 14) + pad(p.port, 7) + pad(p.prefix, 6) + p.data);
+  }
+  out(line());
+  try {
+    const cur = resolveProject({ projectId: typeof lastProjectFlag === 'string' ? lastProjectFlag : null, cwd: process.cwd(), registry: reg });
+    out(`当前目录解析为: ${cur.id} · ${cur.name}（http://127.0.0.1:${cur.port}）`);
+  } catch (e) {
+    out(`当前目录解析: ${e.message}`);
+  }
+}
+
+let lastProjectFlag = null;
+
+let _net = null;
+function isPortFree(port) {
+  return new Promise((resolve) => {
+    if (!_net) _net = null;
+    import('node:net').then(({ default: net }) => {
+      const srv = net.createServer();
+      srv.once('error', () => resolve(false));
+      srv.once('listening', () => srv.close(() => resolve(true)));
+      srv.listen(port, '127.0.0.1');
+    }).catch(() => resolve(true));
+  });
+}
+
+/**
+ * 往项目工作区的 AGENTS.md 写（或更新）一段画布台使用约定。
+ * 用标记包起来，重复调用不会堆叠；保留原有内容。
+ */
+function ensureWorkspaceAgents(project) {
+  const cli = path.join(Store.ROOT, 'canvas.mjs');
+  const readme = path.join(Store.ROOT, 'README.md');
+  const block = [
+    '<!-- canvas-kit:start -->',
+    '## 画布台（图片/视频评审）',
+    '',
+    `本工作区的图像/视频交付统一用画布台（本地服务 http://127.0.0.1:${project.port}，项目 id \`${project.id}\`，编号前缀 \`${project.prefix}-\`，数据在 \`${project.data}\`）。不要把图片直接贴进对话。`,
+    '',
+    `- 出图/出视频后登记：\`node "${cli}" add <文件> --title "标题" --folder 分类 --prompt "提示词" [--parent 旧资产ID]\`，把返回的资产 ID 告诉用户`,
+    `- 看用户批注：\`node "${cli}" pending\`，按输出里的绝对路径看图（批注图 / 局部图 / 原图）`,
+    `- 处理完回写：\`ack\` / \`resolve\` / \`reject <批注ID> --reply "…"\`；出改版必须带 \`--parent\`（自动结案评审并连线）`,
+    `- 批注颜色语义：红=要改 / 黄=待定 / 绿=通过 / 橙=小问题 / 紫=参考`,
+    `- 让页面跳到某张：\`node "${cli}" focus <资产ID>\``,
+    `- 在本工作区里运行 CLI 会自动认到本项目；不要混用其他项目的资产 ID。完整协议见 \`${readme}\``,
+    '<!-- canvas-kit:end -->',
+  ].join('\n');
+  const ag = path.join(project.workspace, 'AGENTS.md');
+  let cur = '';
+  try { cur = fs.readFileSync(ag, 'utf8'); } catch {}
+  const re = /<!-- canvas-kit:start -->[\s\S]*?<!-- canvas-kit:end -->/;
+  if (re.test(cur)) cur = cur.replace(re, block);
+  else cur = (cur.trim() ? cur.replace(/\s*$/, '\n\n') : '') + block + '\n';
+  fs.writeFileSync(ag, cur, 'utf8');
+}
+
+async function cmdProjectAdd({ pos, opt }) {  const id = pos[0];
+  if (!id) { out('用法: node canvas.mjs project-add <项目ID> --name "项目名" --workspace <项目目录> [--data <目录>] [--port <端口>] [--prefix <字母>]'); process.exit(1); }
+  if (!/^[A-Za-z0-9_-]+$/.test(id)) { out('项目ID 只能用字母/数字/下划线/短横'); process.exit(1); }
+  const reg = loadRegistry();
+  if (reg.projects.some((p) => p.id === id)) { out(`项目已存在: ${id}`); process.exit(1); }
+  const workspace = path.resolve(typeof opt.workspace === 'string' ? opt.workspace : process.cwd());
+  if (!fs.existsSync(workspace)) { out(`工作区目录不存在: ${workspace}`); process.exit(1); }
+  const data = path.resolve(typeof opt.data === 'string' ? opt.data : path.join(workspace, 'canvas-data'));
+  const name = typeof opt.name === 'string' ? opt.name : id;
+
+  let prefix = typeof opt.prefix === 'string' ? opt.prefix.trim().toUpperCase().slice(0, 1) : null;
+  if (!prefix) {
+    for (const c of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
+      if (!reg.projects.some((p) => p.prefix === c)) { prefix = c; break; }
+    }
+  }
+  if (!prefix || !/^[A-Z]$/.test(prefix)) { out('前缀必须是 A-Z 的单个字母'); process.exit(1); }
+  if (reg.projects.some((p) => p.prefix === prefix)) { out(`前缀 ${prefix} 已被其他项目使用`); process.exit(1); }
+
+  let port = opt.port !== undefined && opt.port !== true ? Number(opt.port) : null;
+  if (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535)) { out('端口不合法'); process.exit(1); }
+  if (port !== null && reg.projects.some((p) => p.port === port)) { out(`端口 ${port} 已被其他项目使用`); process.exit(1); }
+  if (port === null) {
+    let n = 8787;
+    const used = new Set(reg.projects.map((p) => p.port));
+    while (true) {
+      while (used.has(n)) n++;
+      if (await isPortFree(n)) { port = n; break; }
+      n++;
+    }
+  }
+  const project = normalizeProject({ id, name, port, prefix, data, workspace });
+  saveRegistry({ projects: [...reg.projects, project] });
+  // 在项目目录放一个标记，目录嵌套时也能认对项目
+  const marker = path.join(workspace, '.canvas-project');
+  try {
+    if (!fs.existsSync(marker)) fs.writeFileSync(marker, id + '\n', 'utf8');
+  } catch {}
+  // 往该工作区的 AGENTS.md 写一段画布使用约定，让那个工作区的 AI 会话自动会用
+  try {
+    ensureWorkspaceAgents(project);
+    out(`已写入 ${path.join(workspace, 'AGENTS.md')} 的画布约定`);
+  } catch (e) {
+    out(`⚠ 写入 AGENTS.md 失败（可忽略）: ${e.message}`);
+  }
+  out(`已添加项目 ${id} · ${name}`);
+  out(`  端口 ${port} · 前缀 ${prefix}- · 数据 ${data}`);
+  out(`  打开 http://127.0.0.1:${port}`);
+  out('  （如果服务正在运行，需要在托盘菜单「重启服务」或重启画布台后生效）');
 }
 
 function usage() {
@@ -415,7 +536,10 @@ function usage() {
   node canvas.mjs link <源ID> <目标ID> [--kind 拼接|参考]   加一条上下文连线
   node canvas.mjs unlink <源ID> <目标ID>
   node canvas.mjs open         启动服务并打开浏览器
-  node canvas.mjs paths
+  node canvas.mjs paths        显示当前项目的路径
+  node canvas.mjs projects     列出所有项目与端口
+  node canvas.mjs project-add <项目ID> --name "项目名" --workspace <目录> [--data <目录>] [--port N] [--prefix 字母]
+  node canvas.mjs ... --project <项目ID>   指定操作哪个项目（默认按当前目录自动判断）
 `);
 }
 
@@ -432,6 +556,29 @@ function safeJson(s, dflt) { try { return JSON.parse(s || ''); } catch { return 
 const argv = process.argv.slice(2);
 const cmd = argv.shift();
 const parsed = parseArgs(argv);
+lastProjectFlag = typeof parsed.opt.project === 'string' ? parsed.opt.project : null;
+
+function initProject() {
+  let reg;
+  try { reg = loadRegistry(); } catch (e) { out(e.message); process.exit(1); }
+  let project;
+  try {
+    project = resolveProject({
+      projectId: lastProjectFlag,
+      cwd: process.cwd(),
+      registry: reg,
+    });
+  } catch (e) {
+    if (cmd === 'open' && reg.projects.length) project = reg.projects[0];
+    else { out(e.message); process.exit(1); }
+  }
+  PROJECT = project;
+  S = Store.createStore(project);
+  URL_BASE = `http://127.0.0.1:${project.port}`;
+}
+
+const NO_PROJECT_CMDS = new Set(['projects', 'project-add', 'help', '--help']);
+if (cmd && !NO_PROJECT_CMDS.has(cmd)) initProject();
 
 switch (cmd) {
   case 'add': cmdAdd(parsed); break;
@@ -451,6 +598,8 @@ switch (cmd) {
   case 'reject': cmdStatus({ pos: [cmd, ...parsed.pos], opt: parsed.opt }); break;
   case 'open': await cmdOpen(); break;
   case 'paths': cmdPaths(); break;
+  case 'projects': cmdProjects(); break;
+  case 'project-add': await cmdProjectAdd(parsed); break;
   default: usage(); process.exit(cmd ? 1 : 0);
 }
 

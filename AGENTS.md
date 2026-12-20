@@ -96,6 +96,16 @@ node canvas.mjs close-open [--before 2026-12-10] [--reply "…"] [--force]   # �
 node canvas.mjs rm-fb <批注ID...> [--force]                                 # 删评审记录（含批注图），资产不动
 ```
 
+## 多项目（多个项目时）
+
+画布台支持一套程序 + 一个后台进程 + 每项目独立端口/数据目录，项目登记在 `canvas/projects.json`（本机配置，不进仓库）。
+
+- 查看项目与当前目录解析结果：`node canvas.mjs projects`
+- 新增项目：`node canvas.mjs project-add <项目ID> --name "项目名" --workspace <项目目录>` —— 端口/前缀自动分配，数据默认放 `<项目目录>/canvas-data`，并在项目目录写 `.canvas-project` 标记 + 往该工作区 `AGENTS.md` 追加画布约定；加完让用户托盘「重启服务」
+- 在本项目工作区里直接跑 `node canvas.mjs ...` 即可（CLI 按当前目录自动认项目：`.canvas-project` 标记或 `workspace` 前缀）；**在别的目录操作时用 `--project <id>`**
+- 有 `projects.json` 时匹配不到项目会报错，不会猜；不要混用不同项目的资产 ID
+- 编号前缀由项目配置（默认 `A`，新项目依次 `B`、`C`…）；短号角标 `#MMDD-NNN` 不含字母，对话里带上项目名区分
+
 ## 数据位置
 
-全部数据在 `data/`：`canvas.db`（SQLite）、`assets/`（媒体）、`thumbs/`（缩略图）、`feedback/`（批注图）。拷走 `data/` 即等于拷走全部资产；备份前先退出服务。
+全部数据在 `data/`：`canvas.db`（SQLite）、`assets/`（媒体）、`thumbs/`（缩略图）、`feedback/`（批注图）。多项目时每个项目有自己的数据目录（`projects.json` 的 `data`）。拷走项目的 `data` 目录即等于拷走全部资产；备份前先退出服务。

@@ -5,6 +5,13 @@ data/*.db-wal
 data/*.db-shm
 data/*.log
 
+# 多项目本机配置与项目数据（不要提交）
+projects.json
+.canvas-project
+canvas-data/
+**/canvas-data/
+**/.canvas-project
+
 # 临时目录
 .tmp/
 node_modules/
